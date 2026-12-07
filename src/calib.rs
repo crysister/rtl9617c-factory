@@ -16,11 +16,22 @@ const MAX_XCAP_AX: u8 = 0x7f;
 
 fn byte_field(hs: &str, key: &str) -> Result<u8, String> {
     let value = field(hs, key)?;
-    let parsed = value
-        .trim()
-        .trim_start_matches("0x")
-        .parse::<u32>()
-        .map_err(|_| format!("invalid numeric field {key}: {value}"))?;
+    let trimmed = value.trim();
+    let parsed = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if hex.starts_with('+') {
+            return Err(format!("invalid numeric field {key}: {value}"));
+        }
+        u32::from_str_radix(hex, 16)
+    } else {
+        if trimmed.starts_with('+') {
+            return Err(format!("invalid numeric field {key}: {value}"));
+        }
+        trimmed.parse::<u32>()
+    }
+    .map_err(|_| format!("invalid numeric field {key}: {value}"))?;
     u8::try_from(parsed).map_err(|_| format!("field {key} out of byte range: {value}"))
 }
 
@@ -178,5 +189,19 @@ mod tests {
         let hs = sample_hs("128");
         let mac = [2, 0, 0, 0, 0, 0x10];
         assert!(flash_calibration(&hs, &RADIO0_5G, mac).is_err());
+    }
+
+    #[test]
+    fn byte_field_parses_hex_and_decimal() {
+        let doc = |val: &str| format!(r#"<Value Name="HW_XCAP_WLAN0_AX" Value="{val}"/>"#);
+        assert_eq!(byte_field(&doc("0x10"), "HW_XCAP_WLAN0_AX").unwrap(), 16);
+        assert_eq!(byte_field(&doc("0x7f"), "HW_XCAP_WLAN0_AX").unwrap(), 127);
+        assert_eq!(byte_field(&doc("0xab"), "HW_XCAP_WLAN0_AX").unwrap(), 171);
+        assert_eq!(byte_field(&doc("0X1A"), "HW_XCAP_WLAN0_AX").unwrap(), 26);
+        assert_eq!(byte_field(&doc(" 42 "), "HW_XCAP_WLAN0_AX").unwrap(), 42);
+        assert!(byte_field(&doc("0x100"), "HW_XCAP_WLAN0_AX").is_err());
+        assert!(byte_field(&doc("256"), "HW_XCAP_WLAN0_AX").is_err());
+        assert!(byte_field(&doc("0x"), "HW_XCAP_WLAN0_AX").is_err());
+        assert!(byte_field(&doc("0x+10"), "HW_XCAP_WLAN0_AX").is_err());
     }
 }
