@@ -5,7 +5,6 @@ edition = "2021"
 license = "GPL-2.0-only"
 
 [dependencies]
-lzokay-native = { version = "0.1", default-features = false, features = ["decompress"] }
 flate2 = "1"
 
 [profile.release]

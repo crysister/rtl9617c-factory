@@ -1,6 +1,6 @@
 use crate::crc::register;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Cursor, Read};
+use std::io::Read;
 
 pub type Files = BTreeMap<String, Vec<u8>>;
 
@@ -62,13 +62,220 @@ fn node(d: &[u8], offset: usize) -> Result<&[u8], String> {
     Ok(full)
 }
 
+const M2_MAX_OFFSET: usize = 0x0800;
+const MIN_ZERO_RUN_LENGTH: usize = 4;
+
+fn lzo_read_u8(src: &[u8], ip: &mut usize) -> Result<usize, String> {
+    let b = *src.get(*ip).ok_or("UBIFS LZO input overrun")?;
+    *ip += 1;
+    Ok(b as usize)
+}
+
+fn lzo_read_le16(src: &[u8], ip: &mut usize) -> Result<usize, String> {
+    let v = le16(src, *ip).map_err(|_| "UBIFS LZO input overrun")? as usize;
+    *ip += 2;
+    Ok(v)
+}
+
+fn lzo_read_ext_len(src: &[u8], ip: &mut usize, max_out: usize) -> Result<usize, String> {
+    let mut extra = 0usize;
+    loop {
+        let b = lzo_read_u8(src, ip)?;
+        if b == 0 {
+            extra = extra
+                .checked_add(255)
+                .ok_or("UBIFS LZO length overflow")?;
+            if extra > max_out {
+                return Err("UBIFS LZO output overrun".into());
+            }
+        } else {
+            return extra
+                .checked_add(b)
+                .ok_or_else(|| "UBIFS LZO length overflow".to_string());
+        }
+    }
+}
+
+fn lzo_copy_literals(
+    src: &[u8],
+    ip: &mut usize,
+    out: &mut Vec<u8>,
+    count: usize,
+    max_out: usize,
+) -> Result<(), String> {
+    if count == 0 {
+        return Ok(());
+    }
+    let end_out = out
+        .len()
+        .checked_add(count)
+        .ok_or("UBIFS LZO output overflow")?;
+    if end_out > max_out {
+        return Err("UBIFS LZO output overrun".into());
+    }
+    let end_ip = ip.checked_add(count).ok_or("UBIFS LZO input overflow")?;
+    let chunk = src.get(*ip..end_ip).ok_or("UBIFS LZO input overrun")?;
+    out.extend_from_slice(chunk);
+    *ip = end_ip;
+    Ok(())
+}
+
+fn lzo_copy_match(
+    out: &mut Vec<u8>,
+    dist: usize,
+    count: usize,
+    max_out: usize,
+) -> Result<(), String> {
+    if dist == 0 || dist > out.len() {
+        return Err("UBIFS LZO lookbehind overrun".into());
+    }
+    let end_out = out
+        .len()
+        .checked_add(count)
+        .ok_or("UBIFS LZO output overflow")?;
+    if end_out > max_out {
+        return Err("UBIFS LZO output overrun".into());
+    }
+    let mut m_pos = out.len() - dist;
+    for _ in 0..count {
+        let b = out[m_pos];
+        out.push(b);
+        m_pos += 1;
+    }
+    Ok(())
+}
+
+/// Strictly bounded, panic-free LZO1X / Linux LZO-RLE decompressor mirroring
+/// Linux `lib/lzo/lzo1x_decompress_safe.c`. Never allocates or writes beyond `max_out`.
+fn lzo1x_decompress_safe(input: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+    if input.len() < 3 {
+        return Err("UBIFS LZO input overrun".into());
+    }
+    let mut out = Vec::with_capacity(max_out.min(PAGE_SIZE));
+    let mut ip = 0usize;
+    let mut state = 0usize;
+
+    let bitstream_version = if input.len() >= 5 && input[0] == 17 {
+        let v = input[1];
+        ip = 2;
+        v
+    } else {
+        0
+    };
+
+    let first = *input.get(ip).ok_or("UBIFS LZO input overrun")?;
+    if first > 17 {
+        ip += 1;
+        let t = (first as usize) - 17;
+        lzo_copy_literals(input, &mut ip, &mut out, t, max_out)?;
+        state = if t < 4 { t } else { 4 };
+    }
+
+    loop {
+        let t = lzo_read_u8(input, &mut ip)?;
+        if t < 16 {
+            if state == 0 {
+                let mut lit = t;
+                if lit == 0 {
+                    lit = 15usize
+                        .checked_add(lzo_read_ext_len(input, &mut ip, max_out)?)
+                        .ok_or("UBIFS LZO length overflow")?;
+                }
+                lit = lit.checked_add(3).ok_or("UBIFS LZO length overflow")?;
+                lzo_copy_literals(input, &mut ip, &mut out, lit, max_out)?;
+                state = 4;
+                continue;
+            } else if state != 4 {
+                let next = t & 3;
+                let b = lzo_read_u8(input, &mut ip)?;
+                let dist = 1 + (t >> 2) + (b << 2);
+                lzo_copy_match(&mut out, dist, 2, max_out)?;
+                lzo_copy_literals(input, &mut ip, &mut out, next, max_out)?;
+                state = next;
+                continue;
+            } else {
+                let next = t & 3;
+                let b = lzo_read_u8(input, &mut ip)?;
+                let dist = 1 + M2_MAX_OFFSET + (t >> 2) + (b << 2);
+                lzo_copy_match(&mut out, dist, 3, max_out)?;
+                lzo_copy_literals(input, &mut ip, &mut out, next, max_out)?;
+                state = next;
+                continue;
+            }
+        } else if t >= 64 {
+            let next = t & 3;
+            let b = lzo_read_u8(input, &mut ip)?;
+            let dist = 1 + ((t >> 2) & 7) + (b << 3);
+            let m_len = (t >> 5) + 1;
+            lzo_copy_match(&mut out, dist, m_len, max_out)?;
+            lzo_copy_literals(input, &mut ip, &mut out, next, max_out)?;
+            state = next;
+        } else if t >= 32 {
+            let mut m_len = (t & 31) + 2;
+            if m_len == 2 {
+                m_len = 33usize
+                    .checked_add(lzo_read_ext_len(input, &mut ip, max_out)?)
+                    .ok_or("UBIFS LZO length overflow")?;
+            }
+            let w = lzo_read_le16(input, &mut ip)?;
+            let dist = 1 + (w >> 2);
+            let next = w & 3;
+            lzo_copy_match(&mut out, dist, m_len, max_out)?;
+            lzo_copy_literals(input, &mut ip, &mut out, next, max_out)?;
+            state = next;
+        } else {
+            let peek_w = le16(input, ip).map_err(|_| "UBIFS LZO input overrun")? as usize;
+            if (peek_w & 0xfffc) == 0xfffc && (t & 0xf8) == 0x18 && bitstream_version != 0 {
+                let b2 = *input.get(ip + 2).ok_or("UBIFS LZO input overrun")? as usize;
+                ip += 3;
+                let zlen = ((t & 7) | (b2 << 3)) + MIN_ZERO_RUN_LENGTH;
+                let end_out = out
+                    .len()
+                    .checked_add(zlen)
+                    .ok_or("UBIFS LZO output overflow")?;
+                if end_out > max_out {
+                    return Err("UBIFS LZO output overrun".into());
+                }
+                out.resize(end_out, 0);
+                let next = peek_w & 3;
+                lzo_copy_literals(input, &mut ip, &mut out, next, max_out)?;
+                state = next;
+            } else {
+                let high_dist = (t & 8) << 11;
+                let mut m_len = (t & 7) + 2;
+                if m_len == 2 {
+                    m_len = 9usize
+                        .checked_add(lzo_read_ext_len(input, &mut ip, max_out)?)
+                        .ok_or("UBIFS LZO length overflow")?;
+                }
+                let w = lzo_read_le16(input, &mut ip)?;
+                let raw_dist = high_dist + (w >> 2);
+                if raw_dist == 0 {
+                    if m_len != 3 {
+                        return Err("UBIFS LZO malformed EOF marker".into());
+                    }
+                    if ip != input.len() {
+                        return Err("UBIFS LZO trailing input after EOF".into());
+                    }
+                    return Ok(out);
+                }
+                let dist = raw_dist + 0x4000;
+                let next = w & 3;
+                lzo_copy_match(&mut out, dist, m_len, max_out)?;
+                lzo_copy_literals(input, &mut ip, &mut out, next, max_out)?;
+                state = next;
+            }
+        }
+    }
+}
+
 fn decompress(d: &[u8], size: usize, kind: u16) -> Result<Vec<u8>, String> {
     if size > MAX_FILE {
         return Err("UBIFS data block too large".into());
     }
     let out = match kind {
         0 => d.to_vec(),
-        1 => lzokay_native::decompress(&mut Cursor::new(d), Some(size)).map_err(|e| e.to_string())?,
+        1 => lzo1x_decompress_safe(d, size)?,
         2 => {
             let mut out = Vec::new();
             flate2::read::DeflateDecoder::new(d)
@@ -230,8 +437,11 @@ fn build_files(
         if !visited.insert(parent) {
             return Err("UBIFS directory tree contains a cycle".into());
         }
-        for ((p, name), ino) in dents {
-            if *p != parent || *ino == 0 || root_file.is_some_and(|wanted| wanted != name.as_str()) {
+        for ((_, name), ino) in dents
+            .range((parent, String::new())..)
+            .take_while(|((p, _), _)| *p == parent)
+        {
+            if *ino == 0 || root_file.is_some_and(|wanted| wanted != name.as_str()) {
                 continue;
             }
             let path = if prefix.is_empty() {
@@ -344,5 +554,42 @@ mod tests {
         assert!(node(&buf, 8).is_err());
         assert!(node(&buf, usize::MAX - 4).is_err());
         assert!(le32(&buf, usize::MAX - 2).is_err());
+    }
+
+    #[test]
+    fn lzo1x_decodes_valid_literals_rle_and_zero_runs() {
+        // Initial literal run: 17 + 4 = 21 => 4 literals "ABCD", then M2 match len=5, dist=2
+        // (copies "CDCDC"), next=0, then EOF (0x11 0x00 0x00).
+        // M2 header: len=5 => (m_len-1)<<5 = 4<<5 = 0x80; dist=2 => (dist-1)=1 => ((1&7)<<2)=0x04; next=0 => 0x84, b=0x00.
+        let stream = [21u8, b'A', b'B', b'C', b'D', 0x84, 0x00, 0x11, 0x00, 0x00];
+        let out = decompress(&stream, 9, 1).unwrap();
+        assert_eq!(out, b"ABCDCDCDC");
+
+        // Linux LZO-RLE bitstream_version=1 zero-run: header [17, 1], then 1 literal 'X' (17+1=18),
+        // then zero-run of 4 + 12 = 16 zeros (t=0x18|(12&7)=0x1c, w=0xfffc, b2=12>>3=1), then EOF.
+        let rle = [17u8, 1, 18, b'X', 0x1c, 0xfc, 0xff, 0x01, 0x11, 0x00, 0x00];
+        let out_rle = decompress(&rle, 17, 1).unwrap();
+        assert_eq!(out_rle[0], b'X');
+        assert!(out_rle[1..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn lzo1x_rejects_decompression_bomb_and_invalid_lookbehind() {
+        // Bomb: 1 literal 'A', then M3 extended match (t=0x20, many 0x00 bytes -> huge repeat at dist=1)
+        // Must fail cleanly with output overrun without allocating or panicking.
+        let mut bomb = vec![18u8, b'A', 0x20];
+        bomb.extend(std::iter::repeat(0u8).take(1024));
+        bomb.extend_from_slice(&[0x01, 0x00, 0x00, 0x11, 0x00, 0x00]);
+        let err = decompress(&bomb, 64, 1).unwrap_err();
+        assert!(err.contains("output overrun"), "unexpected err: {err}");
+
+        // Lookbehind overrun: 1 literal 'A', then M2 match at dist=10 > out.len()=1
+        let bad_lb = [18u8, b'A', 0x64, 0x01, 0x11, 0x00, 0x00];
+        let err_lb = decompress(&bad_lb, 16, 1).unwrap_err();
+        assert!(err_lb.contains("lookbehind overrun"), "unexpected err: {err_lb}");
+
+        // Trailing bytes after EOF rejected cleanly
+        let trailing = [21u8, b'A', b'B', b'C', b'D', 0x11, 0x00, 0x00, 0xff];
+        assert!(decompress(&trailing, 4, 1).is_err());
     }
 }
