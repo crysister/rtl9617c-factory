@@ -70,7 +70,7 @@ pub fn parse(image: &[u8]) -> Result<Image, String> {
         let vid_end = vid_offset
             .checked_add(64)
             .ok_or("UBI header offsets out of range")?;
-        if vid_offset >= peb_size || data_offset > peb_size || vid_end > peb_size {
+        if vid_offset >= peb_size || data_offset >= peb_size || vid_end > peb_size {
             return Err("UBI header offsets out of range".into());
         }
         let vid = &chunk[vid_offset..vid_end];
@@ -87,6 +87,8 @@ pub fn parse(image: &[u8]) -> Result<Image, String> {
         let payload = chunk[data_offset..].to_vec();
         if leb_size == 0 {
             leb_size = payload.len();
+        } else if payload.len() != leb_size {
+            return Err("inconsistent UBI LEB size across PEBs".into());
         }
         if vid[6] != 0 || vid[5] == 2 {
             let size = data_size.min(payload.len());

@@ -209,15 +209,23 @@ fn extract_files(lebs: &[Vec<u8>], root_file: Option<&str>) -> Result<Files, Str
     build_files(&dents, &sizes, &chunks, root_file)
 }
 
+const MAX_TOTAL_EXTRACTED: usize = 64 * 1024 * 1024;
+
 fn build_files(
     dents: &BTreeMap<(u64, String), u64>,
     sizes: &BTreeMap<u64, usize>,
     chunks: &BTreeMap<(u64, u32), &[u8]>,
     root_file: Option<&str>,
 ) -> Result<Files, String> {
+    let mut chunks_by_ino: BTreeMap<u64, Vec<(u32, &[u8])>> = BTreeMap::new();
+    for (&(ino, block), &node) in chunks {
+        chunks_by_ino.entry(ino).or_default().push((block, node));
+    }
+
     let mut files = Files::new();
     let mut todo = vec![(1u64, String::new())];
     let mut visited: BTreeSet<u64> = BTreeSet::new();
+    let mut total_extracted = 0usize;
     while let Some((parent, prefix)) = todo.pop() {
         if !visited.insert(parent) {
             return Err("UBIFS directory tree contains a cycle".into());
@@ -236,12 +244,19 @@ fn build_files(
                     if size > MAX_FILE {
                         return Err(format!("{path} exceeds the size limit"));
                     }
+                    total_extracted = total_extracted
+                        .checked_add(size)
+                        .ok_or("UBIFS extracted archive size overflow")?;
+                    if total_extracted > MAX_TOTAL_EXTRACTED {
+                        return Err("UBIFS extracted archive exceeds cumulative size limit".into());
+                    }
+                    let ino_chunks = chunks_by_ino.get(ino).map(Vec::as_slice).unwrap_or(&[]);
+                    if size > 1024 * 1024 && ino_chunks.is_empty() {
+                        return Err(format!("{path} is an unbacked sparse UBIFS file"));
+                    }
                     let mut out = vec![0u8; size];
-                    for ((i, block), n) in chunks {
-                        if *i != *ino {
-                            continue;
-                        }
-                        let start = (*block as usize)
+                    for &(block, n) in ino_chunks {
+                        let start = (block as usize)
                             .checked_mul(PAGE_SIZE)
                             .ok_or("UBIFS block offset overflow")?;
                         if start >= size {
@@ -293,6 +308,32 @@ mod tests {
             build_files(&dents, &sizes, &chunks, None).unwrap_err(),
             "unrelated.bin exceeds the size limit"
         );
+    }
+
+    #[test]
+    fn rejects_sparse_and_cumulative_memory_amplification() {
+        let mut dents = BTreeMap::new();
+        let mut sizes = BTreeMap::new();
+        let chunks = BTreeMap::new();
+        sizes.insert(10, 2 * 1024 * 1024);
+        dents.insert((1, "sparse.bin".to_string()), 10);
+        assert!(build_files(&dents, &sizes, &chunks, None)
+            .unwrap_err()
+            .contains("unbacked sparse"));
+
+        let mut dents2 = BTreeMap::new();
+        let mut sizes2 = BTreeMap::new();
+        let mut node = vec![0u8; 48];
+        node[40..44].copy_from_slice(&4u32.to_le_bytes());
+        node.extend_from_slice(b"data");
+        let chunks2 = BTreeMap::from([((20, 0), node.as_slice())]);
+        sizes2.insert(20, MAX_FILE);
+        for i in 0..5 {
+            dents2.insert((1, format!("dup{i}.bin")), 20);
+        }
+        assert!(build_files(&dents2, &sizes2, &chunks2, None)
+            .unwrap_err()
+            .contains("cumulative size limit"));
     }
 
     #[test]
