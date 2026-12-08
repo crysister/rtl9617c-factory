@@ -11,11 +11,17 @@ impl EnvSet {
     }
 }
 
+/// Compare U-Boot redundant environment 8-bit serial flags with wraparound
+/// handling (`255 -> 0` wraps around to newer).
+fn flags_newer(candidate: u8, current: u8) -> bool {
+    (candidate.wrapping_sub(current) as i8) > 0
+}
+
 pub fn load(partitions: &[&[u8]]) -> Result<EnvSet, String> {
     let mut best: Option<(u8, usize, BTreeMap<String, String>)> = None;
     for (index, partition) in partitions.iter().enumerate() {
         if let Some((flags, variables)) = parse(partition) {
-            if best.as_ref().map_or(true, |(f, ..)| flags > *f) {
+            if best.as_ref().map_or(true, |(f, ..)| flags_newer(flags, *f)) {
                 best = Some((flags, index, variables));
             }
         }
@@ -38,7 +44,9 @@ fn parse(data: &[u8]) -> Option<(u8, BTreeMap<String, String>)> {
     let mut map = BTreeMap::new();
     for entry in body.split(|&b| b == 0) {
         if entry.is_empty() {
-            continue;
+            // Double-NUL (`\0\0`) terminates a U-Boot environment block; ignore
+            // any stale bytes remaining in the padded tail of the partition.
+            break;
         }
         let text = std::str::from_utf8(entry).ok()?;
         let (key, value) = text.split_once('=')?;
@@ -82,5 +90,26 @@ mod tests {
     #[test]
     fn rejects_invalid_partitions() {
         assert!(load(&[&[0xff; 64]]).is_err());
+    }
+
+    #[test]
+    fn stops_parsing_at_double_nul_terminator() {
+        let mut body = Vec::new();
+        body.extend_from_slice(b"ethaddr=00:11:22:33:44:55\0\0stale=junk\0ethaddr=ff:ff:ff:ff:ff:ff\0");
+        body.resize(96, 0);
+        let mut raw = zlib(&body).to_le_bytes().to_vec();
+        raw.push(1);
+        raw.extend_from_slice(&body);
+        let set = load(&[&raw]).unwrap();
+        assert_eq!(set.get("ethaddr"), Some("00:11:22:33:44:55"));
+        assert_eq!(set.get("stale"), None);
+    }
+
+    #[test]
+    fn handles_8bit_flags_wraparound_255_to_0() {
+        let old = encode_env(255, &[("k", "old_255")]);
+        let wrapped = encode_env(0, &[("k", "new_0")]);
+        assert_eq!(load(&[&old, &wrapped]).unwrap().get("k"), Some("new_0"));
+        assert_eq!(load(&[&wrapped, &old]).unwrap().get("k"), Some("new_0"));
     }
 }
